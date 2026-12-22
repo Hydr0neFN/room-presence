@@ -1,114 +1,112 @@
 **English** · [繁體中文](README.zh-TW.md)
 
-# Room presence (WiFi + BLE device-free / device-based room location)
+# Which corner of my room am I in
 
-Question answered: which zone of the room is the owner in - KITCHEN / WORK DESK / PC DESK / BED / home (place unknown) / away.
+`sensor.yui_room_zone` is a Home Assistant sensor that says kitchen, work desk, PC desk, bed, bathroom, home (place unknown) or away, for my one-room studio. The listeners are ESP32 boards that already had other jobs (light bar, desk panel, light controller, electricity-meter reader) plus a Raspberry Pi. They hear my phone's Bluetooth and watch how my body disturbs their WiFi.
 
-## At a glance
+The part that did not go as planned: adding the WiFi features to the phone's Bluetooth fingerprint made the match worse, 0.82 down to 0.48. WiFi now goes into a small tracker with memory instead.
 
-| | |
-|---|---|
-| **Problem** | Which zone of the room the owner is in: kitchen, work desk, PC desk, bed, home (place unknown), away. |
-| **What I built** | Two first-class signal families, fused in HA (`ha/room_presence.yaml`) by nearest calibrated fingerprint: WiFi sensing with no device on the person (CSI + link RSSI), and the BLE RSSI of the owner's phone per anchor. |
-| **Result** | `sensor.yui_room_zone` in Home Assistant. Zone accuracy with BLE only 0.82, CSI only 0.48 (0.62 with motion features only): 85 manual labels, 4 zones, leave-one-visit-out. |
-| **Stack** | ESP32-C3 (lightbar2mqtt, LightController, powermon), NLDeskCYD ESP32 panel, ESPHome D1 minis, Raspberry Pi, Home Assistant, MQTT. |
+![Zone accuracy: BLE alone 0.82, BLE plus WiFi features 0.62 and 0.48; a replay where the new tracker scored 0.95 against 0.61 for the classifier it replaced](docs/img/zone-accuracy.png)
 
-## How it works
+Left: leave-one-visit-out on 85 manual labels, 2026-10-28. Right: a replay of the 11-03 to 11-13 logs; the two panels are not comparable. The raw labels are not in this repo, so these numbers come from the notes and commit messages and cannot be re-run from a clone.
 
-```
-BLE phone RSSI --+
-WiFi CSI --------+- ESP32 / Pi anchors -- MQTT --> Home Assistant
-PC idle ---------+                                nearest fingerprint
-                                                        |
-                                             sensor.yui_room_zone
-```
+## Who is listening
 
-- Each anchor ESP32 pings the gateway at ~20 Hz, reads the per-subcarrier channel amplitude (L-LTF) of the replies and publishes a 1 s summary ~2 Hz to `presence/<node>/csi`.
-- The ESPHome kitchenradar and NeoPixel publish their WiFi RSSI every 1 s; the CSI `motion` value becomes the 10 s mean `sensor.rp_link_<node>_motion`, the link RSSI the 20 s standard deviation (dB).
-- Every anchor publishes `presence/<node>/apple` every 3 s: its BLE RSSI of the owner's phone is a position fingerprint.
-- `calibrate.py --zone <z>` stores, per zone, the median BLE phone RSSI per node plus the median CSI/link features.
-- HA picks the zone with the smallest RMS distance (BLE in dB, features in sigma x `input_number.rp_feat_weight_db`, default 6 dB; unavailable features are skipped).
-
-## Design
-Two first-class signal families, fused in HA (`ha/room_presence.yaml`) by nearest calibrated fingerprint:
-1. WiFi sensing, no device on the person needed.
-   - CSI: each anchor ESP32 pings the gateway at ~20 Hz, reads the per-subcarrier channel amplitude (L-LTF) of the replies and publishes a 1 s summary (motion, still, mean, rssi, rssi_sd, n, ok) ~2 Hz to `presence/<node>/csi`. A body moving in the room disturbs the channel; the HA statistics sensor `sensor.rp_link_<node>_motion` is the 10 s mean of `motion` (per-mille).
-   - Link RSSI: the ESPHome kitchenradar and NeoPixel publish their WiFi RSSI every 1 s; `sensor.rp_link_kitchenradar_motion` / `_neopixel_motion` are the 20 s standard deviation (dB).
-2. BLE: the owner's phone (Apple Continuity adverts) seen by every anchor; its RSSI per anchor is a position fingerprint. Nodes publish `presence/<node>/apple` every 3 s. With the phone IRK loaded only the owner's phone (rotating private address resolved) counts; without it the strongest NON-stationary Apple advert is used (MacBooks/iPad under the desk are filtered as stationary after 5 min).
-3. Extra evidence: PC idle time/lock (`PresencePcIdle` scheduled task -> `presence/pcdesk/idle`; unlocked and idle < 60 s = pc_desk) and the kitchen radar (presence + distance < `rp_kitchen_max_cm` = kitchen hint).
-
-Fusion: `calibrate.py --zone <z>` stores, per zone, the median BLE phone RSSI per node plus the median CSI/link features (the quiet-vs-motion levels at that spot). HA picks the zone with the smallest RMS distance (BLE in dB, features in sigma x `input_number.rp_feat_weight_db`, default 6 dB; unavailable features are skipped, hysteresis `rp_fp_hysteresis` 2.5 dB). Order in `yui_room_zone`: PC active -> pc_desk; `yui_home` off -> away; kitchen radar hint -> kitchen; all BLE below `rp_min_rssi` -> home; fingerprint zone; fallback stronger of pcdesk/workdesk.
-
-## What the measurements showed
-
-At 13:28-13:32 an owner sitting at the PC was shown "kitchen" (1800 W + light). Kitchen evidence is the radar only (`rp_kitchen_radar_hint`); powermon >= 1000 W and the kitchen light count only while the radar saw someone within the last 2 min (`rp_kitchen_radar_recent`). Replay `analysis/a10_sim_fix.py` (`analysis/out_a10_kitchen_radar_only.txt`): kitchen rows 603 -> 486, 117 rows -> home, zone accuracy vs weak labels unchanged.
-
-CSI-only zone accuracy (`tools/fp_eval.py cv analysis/data/export.csv --cv visits --purge-s 15`, 85 manual labels, 4 zones, leave-one-visit-out): BLE only 0.82; CSI weighted up to w = 6 dB 0.48 (motion features only 0.62); so CSI alone is clearly worse than BLE with the current features.
-
-pcdesk reset 17:13 on 10-27 was a board reset (brownout/USB supply), not a stuck publish; the old guard then kept BLE off for the whole boot. Fixed by the deferred start.
-
-workdesk (LightController, RSSI mean -73.6 dBm, the weakest link; ping from `<server>` avg 25 ms / max 66 ms vs 8 ms for kitchenradar): `light.channel_b` (the HomeKit light on the same board) is unavailable in the same windows as the presence outages, ESPHome kitchenradar / neopixel never were, other presence nodes were fine. So the whole board leaves the network, not only the presence stream; it pre-dates the presence firmware (owner). Not yet separable into reboot vs Wi-Fi loss: sensor `sensor.rp_<node>_uptime` (new, from the `/ble` status) shows it at the next outage.
-
-## Anchor map
-The room is one long rectangle: kitchen/door at one end, window and bed at the far end, PC desk and work bench on opposite long walls near the bed end.
-| Node | Where | Hardware |
+| Node | Day job | What it sends |
 |---|---|---|
-| `pcdesk` | under the PC desk, far-left back corner, next to a power strip, shadowed by the body when seated, right beside the MacBooks | lightbar2mqtt ESP32-C3 |
-| `cyd` | ON TOP of the PC desk (best pc_desk anchor, line of sight to the seated person) | NLDeskCYD ESP32 panel |
-| `workdesk` | work bench | LightController ESP32-C3 |
-| `nlpi` | on the floor under the bed in front of a metal radiator, next to the TP-Link AX10 (2.4 GHz AP); BLE only | Raspberry Pi |
-| `kitchen` | powermon ESP32-C3 at the electricity meter / kitchen; TODAY the board still sits at the PC (not on the meter): do not calibrate zone `kitchen` with it until it is installed | powermon C3 |
-| links | kitchenradar (`<kitchenradar-ip>`), neopixel (`<neopixel-ip>`) WiFi RSSI only; kitchenradar also gives the radar hint | ESPHome D1 minis |
-`pcdesk` and `nlpi` are nearly collinear and both distorted by metal and 2.4 GHz traffic: never trust "strongest anchor wins", use the fingerprints.
+| `pcdesk` | light bar controller ([lightbar2mqtt](https://github.com/Hydr0neFN/lightbar2mqtt) ESP32-C3), under the PC desk | phone RSSI, WiFi CSI |
+| `cyd` | [NLDeskCYD](https://github.com/Hydr0neFN/NLDeskCYD) touch panel, on top of the PC desk | phone RSSI, WiFi CSI |
+| `workdesk` | [LightController](https://github.com/Hydr0neFN/LightController) ESP32-C3 at the work bench | phone RSSI, WiFi CSI |
+| `kitchen` | [powermon](https://github.com/Hydr0neFN/powermon) ESP32-C3 by the electricity meter | phone RSSI, WiFi CSI |
+| `nlpi` | Raspberry Pi under the bed | phone RSSI only |
+| kitchenradar, neopixel | ESPHome D1 minis | WiFi link RSSI; kitchenradar also has a presence radar |
+| PC | the computer I sit at | idle time and lock state, every 10 s |
 
-## Owner facts this design follows
-- Phone: goes out with the owner 100 %. Watch: 90 %, and AT HOME IT LIES ON A TABLE (worn only outdoors; the owner takes it off for typing/gaming). So the watch is NEVER a zone signal; it only supports home/away.
-- Static Apple devices: 2 MacBooks wedged under the PC desk board and an iPad on a desk arm mount. They advertise all day with a fixed RSSI. See "Stationary filter".
-- Anchors: the lightbar ESP32-C3 sits under the PC desk in the far-left back corner next to a power strip and cable mess, shadowed by the owner's body when seated and right beside the Macs; `<server>` lies on the floor under the bed in front of a metal radiator among power adapters, with the TP-Link AX10 (2.4 GHz AP) next to it; LightController sits at the work bench; the NLDeskCYD display sits ON TOP of the PC desk and would be the best pc_desk anchor (BLE + CSI now run on it, see Current status). The room is one long rectangle: kitchen/door at one end, window and bed at the far end, PC desk and work bench on the opposite long walls near the bed end. Consequences: pcdesk and nlpi are nearly collinear and both distorted by metal and 2.4 GHz traffic, so never trust "strongest anchor wins": use the calibrated fingerprints. Calibrate with the same phone orientation you normally carry it in.
+The room is one long rectangle: kitchen and door at one end, window and bed at the other, PC desk and work bench facing each other near the bed end. The placement is bad in ways that matter. `pcdesk` sits in the back corner next to a power strip and is shadowed by my body when I sit down. `nlpi` lies on the floor in front of a metal radiator, next to the 2.4 GHz access point. So "the strongest anchor wins" does not work here.
 
-## Current status (2026-10-27 ~14:50)
-All firmware images: `firmware/` (contain secrets, gitignored); rollback images: `rollback/`. OTA from this PC fails (firewall: the device cannot connect back) - always OTA from `<server>`. HA package `ha/room_presence.yaml` deployed 13:13; `sensor.yui_room_zone` is the result entity. The master switch `input_boolean.room_presence_automations` is OFF.
-Device table, 2026-10-28 changes, rollback steps, owner checklist and bring-up log: [Operations](docs/operations.md).
+## How a zone is decided
 
-## Limits and open items
-- CSI and link RSSI see MOTION. A person sitting still for minutes reads as "empty room" in those features; the BLE phone RSSI and PC idle carry the still case. Features help to tell a zone from an empty room, not to count people.
-- BLE RSSI is noisy (+-5-10 dB), depends on how the phone is carried and on the body shadow; pcdesk/nlpi geometry is poor. Expect zone flips near borders; hysteresis helps, it does not make it exact.
-- Without the phone IRK a phone lying still 5+ min looks stationary and is filtered, and neighbours' phones can win: calibrate with the same mode you will run in and re-calibrate when the IRK is loaded.
-- Fingerprints are only as good as the 60 s calibration; re-run ALL zones after adding/moving an anchor or changing firmware. After a node restart wait 5 min (stationary filter).
-- All anchors share the 2.4 GHz band with the AP and each other; ~20 Hz ping traffic per CSI node (4 nodes) is non-trivial airtime. If WiFi gets flaky, `csi_off` the less useful nodes first.
-- The kitchen node is not at the kitchen yet; the kitchen zone currently rests on the radar hint only.
-- No second person tracking, no direction, no identity beyond the phone IRK.
-- Known open: the loop-WDT is not fault-injected; a NimBLE host-task wedge is now bounded by it on the lightbar only (cyd / LightController / powermon still have the 200 ms try-lock but no loop WDT).
+First match wins, top to bottom:
 
-## Build / run
-Calibrate one zone at a time (phone in the usual pocket, ~1 min each, nobody else moving in the room):
+```mermaid
+flowchart LR
+  E["4 ESP32 anchors<br>phone RSSI + CSI"] --> M[("MQTT")]
+  P["Pi<br>phone RSSI"] --> M
+  M --> T["tracker on the Pi"]
+  M --> F["fingerprint match"]
+  T --> H["rule ladder in HA"]
+  F --> H
+  R["kitchen radar<br>PC idle time"] --> H
+  H --> Z["yui_room_zone"]
 ```
-py -3.13 calibrate.py --zone kitchen
-py -3.13 calibrate.py --zone work_desk
-py -3.13 calibrate.py --zone pc_desk
-py -3.13 calibrate.py --zone bed
+
+| Order | If | Zone |
+|---|---|---|
+| 1 | PC unlocked and idle under 60 s | pc_desk |
+| 2 | phone not at home | away |
+| 3 | I was at the PC, it is unlocked, idle under 5 min, radar quiet | pc_desk (a pause is not leaving) |
+| 4 | kitchen radar sees someone | kitchen, or bathroom beyond a set distance |
+| 5 | no anchor hears the phone | home |
+| 6 | the tracker's answer is fresh and confident enough | its zone |
+| 7 | night, at home, nothing moving on the PC or radar, phone steady | bed |
+| 8 | otherwise | nearest BLE fingerprint |
+
+The two estimators behind rows 6 and 8:
+
+- **Tracker** (`nlpi/presence-track`): a Gaussian naive Bayes over phone and watch RSSI plus CSI motion and stillness, trained on 7 days of rule-based labels, followed by a hidden Markov filter. The filter strongly prefers to leave me where I was until it sees a burst of motion on two or more nodes. A new zone replaces the old one at confidence 0.7, or after 2 minutes of being ahead.
+- **Fingerprint** (the fallback): `calibrate.py --zone <z>` stores the median phone RSSI per node while I stand or sit in a zone, and HA picks the nearest one. `cyd` and `pcdesk` count double, `nlpi` is left out. WiFi features can be mixed in with `rp_feat_weight_db`, which is 0 (off).
+
+`input_boolean.rp_csi_lead` switches the tracker off and leaves the fingerprint-only cascade. There is one exception to the ladder: at night, if the tracker says bed with confidence 0.7 or more, a silent phone does not send me "home", because a phone on the charger drops out for minutes.
+
+## Calibrating
+
+```bash
+python calibrate.py --zone pc_desk   # also kitchen, work_desk, bed, bathroom; 60 s each
+python calibrate.py --show
 ```
-`--show --feat-note` prints the stored BLE levels and CSI/link features; `--clear <zone>` removes one. Link features need `ssh <server>` to work from this PC.
-Redeploy HA: scp `ha\room_presence.yaml` to `/opt/homeassistant/config/packages/`, `docker exec homeassistant python -m homeassistant --script check_config -c /config`, then `docker restart homeassistant`.
-Unit tests: `py -3.13 -I -m unittest` in `nlpi\` (7 tests); `python tools/test_weak_labels.py`; `python nlpi/test_zone_log.py`.
-Node firmware, OTA routes and build dirs: [Firmware and nodes](docs/firmware.md).
 
-## Repo layout
-- `analysis/` - replay scripts and outputs for the kitchen-evidence fix (`a10_sim_fix.py`, `out_a10_*.txt`).
-- `csi/` - CSI presence module (`csi_presence.cpp/.h`).
-- `ha/` - HA package `room_presence.yaml`, dashboard view sources, `fake_test.py`, `ha_states.py`, `test_fp_features.py`.
-- `lc-port/` - LightController CSI hooks diff and `patch_cyd.py`.
-- `nlpi/` - services for the Pi: BLE scanner, calibration service, label site, zone log, power log, unit tests.
-- `pc-idle/` - PC idle publisher and the scheduled-task installer.
-- `tools/` - build/OTA helpers and evaluation scripts (`fp_eval.py`, `weak_labels.py`, `espota_slow.py`).
-- `calibrate.py` and the patches at the root: `lightcontroller-ble-presence.patch`, `ble-watchdog.diff`, `ble-presence-guard.diff`, `cyd-port.diff`, `cyd-port2.diff.txt`, `ping_before_ps.txt`, `ping_after_ps.txt`.
+The broker address is written into `connect()` and the password comes from `pc-idle/mqtt-pass.local` (not in the repo). Carry the phone the way you normally do and keep others still. Redo every zone after moving an anchor, changing firmware or loading the IRK, and give a restarted node 5 minutes for its stationary filter.
 
-## Docs
-- [Operations: status and rollback](docs/operations.md) - deployment state, rollback, owner checklist, bring-up log.
-- [Firmware and nodes](docs/firmware.md) - per-node firmware, OTA routes, the AX10 RSSI question.
-- [Home Assistant and data logs](docs/home-assistant.md) - entities, IRK, calibration service, label site, zone log, power log.
-- [Prior art](docs/prior-art.md) - what was read and what was not copied yet.
+## What went wrong on the way
 
-## License
+- **I sat at the PC and was in the kitchen.** On 28 October, an 1800 W load and the kitchen light outvoted everything. Now power and light only count if the radar saw someone in the last 2 minutes. In a replay, kitchen rows fell from 603 to 486.
+- **The zone jumped about every 45 s while I sat still.** Every tick was decided alone, with stale fingerprints and CSI calibrated from one visit. That is why the tracker exists. Its commit reports 3.8 zone changes per hour on the replay above.
+- **Two MacBooks and an iPad advertise all day** from the desk. A filter drops any address whose signal stays within 6 dB for 5 minutes. A phone lying still looks the same, which is one reason to load the phone's IRK.
+- **The watch mostly lies on a table at home**, so the fingerprint matcher ignores it for zones. The tracker does take its RSSI as one more feature.
 
-MIT License. See [LICENSE](LICENSE).
+## The signals
+
+- **WiFi CSI**: each ESP32 pings the gateway at 25 Hz, reads the per-subcarrier channel amplitude of the replies and publishes a 1 s summary about twice a second to `presence/<node>/csi`. No extra gear on the access point.
+- **BLE**: every anchor publishes the phone's RSSI to `presence/<node>/apple` every 3 s. With the phone's IRK loaded it follows the phone through its rotating private addresses ([how to get the IRK](docs/home-assistant.md)). Without it, it takes the strongest Apple advert that is not stationary, which includes visitors and neighbours.
+
+## Limits
+
+- CSI and link RSSI see motion. Sit still for a few minutes and they read an empty room; the phone and the PC idle time carry that case.
+- BLE RSSI swings by 5 to 10 dB with the pocket and the body in the way. Expect flips at zone borders.
+- The anchors share the 2.4 GHz band with everything else. If WiFi gets flaky, `csi_off` on the least useful node first.
+- Automations ship switched off (`input_boolean.room_presence_automations`). The light bar and work desk rules act only once you turn it on.
+- No second person, no direction, no identity beyond the phone.
+- This is built around one room and one person. Read it for the method; it will not install on your house as is.
+
+## Trying the parts that need no hardware
+
+The filter, tracker, label-rule and CSI tests run on a laptop:
+
+```bash
+python nlpi/presence-track/test_tracker.py
+python nlpi/test_stationary.py
+python nlpi/test_zone_log.py
+python tools/test_weak_labels.py
+python nlpi/presence-csi/test_csi.py
+```
+
+## Where things are
+
+- `csi/` the firmware CSI module, shared by all ESP32 anchors. The BLE and CSI hooks for the other repos are the `*.patch` and `*.diff` files at the root and in `lc-port/`.
+- `ha/room_presence.yaml` the Home Assistant package: the cascade, the fingerprint matcher, the automations.
+- `nlpi/` the Pi services: BLE scanner, tracker, calibration, label site, zone and power logs.
+- `pc-idle/` the PC idle publisher. `tools/` build, OTA and evaluation scripts. `calibrate.py` fingerprint calibration from the PC.
+
+More: [operations, rollback and bring-up log](docs/operations.md) · [firmware and nodes](docs/firmware.md) · [Home Assistant and data logs](docs/home-assistant.md) · [prior art](docs/prior-art.md)
+
+The last commit here is from 2026-11-14. MIT License, see [LICENSE](LICENSE).

@@ -1,114 +1,112 @@
 [English](README.md) · **繁體中文**
 
-# 房間定位（WiFi + BLE：免裝置與帶裝置的房內位置）
+# 我現在在房間的哪個角落
 
-回答的問題：房間裡的人在哪一區 - KITCHEN / WORK DESK / PC DESK / BED / home（位置不明）/ away。
+`sensor.yui_room_zone` 是一個 Home Assistant 感測器，告訴你我人在套房的哪裡：kitchen、work desk、PC desk、bed、bathroom、home（在家但位置不明）或 away。負責聽的是幾塊本來就另有工作的 ESP32 板子（燈條、桌上面板、燈控、電表讀取器），外加一台 Raspberry Pi。它們收我手機的藍牙，也看我的身體怎麼干擾它們的 WiFi。
 
-## 總覽
+出乎意料的是：把 WiFi 特徵加進手機藍牙指紋，比對反而變差，從 0.82 掉到 0.48。現在 WiFi 資料改餵給一個有記憶的小型追蹤器。
 
-| | |
-|---|---|
-| **問題** | 房間裡的人在哪一區：kitchen、work desk、PC desk、bed、home（位置不明）、away。 |
-| **做出來的東西** | 兩類主要訊號在 HA（`ha/room_presence.yaml`）裡用最近鄰校正指紋融合：一種是量 WiFi（CSI 加 link RSSI），人身上不用帶裝置；另一種是各錨點收到屋主手機的 BLE RSSI。 |
-| **結果** | HA 裡的 `sensor.yui_room_zone`。分區準確率：只用 BLE 0.82，只用 CSI 0.48（只取 motion 特徵 0.62）：85 筆人工標註、4 個區域、leave-one-visit-out。 |
-| **技術堆疊** | ESP32-C3（lightbar2mqtt、LightController、powermon）、NLDeskCYD ESP32 面板、ESPHome D1 mini、Raspberry Pi、Home Assistant、MQTT。 |
+![分區準確率：只用 BLE 0.82，BLE 加 WiFi 特徵 0.62 與 0.48；重跑紀錄裡新追蹤器 0.95，舊分類器 0.61](docs/img/zone-accuracy.png)
 
-## 運作方式
+左圖是 2026-10-28 用 85 筆人工標註做的 leave-one-visit-out；右圖是拿 11-03 到 11-13 的紀錄重跑，兩張不能互比。原始標註不在這個 repo 裡，數字出自筆記和 commit 訊息，clone 下來沒辦法重跑。
 
-```
-BLE phone RSSI --+
-WiFi CSI --------+- ESP32 / Pi anchors -- MQTT --> Home Assistant
-PC idle ---------+                                nearest fingerprint
-                                                        |
-                                             sensor.yui_room_zone
-```
+## 誰在聽
 
-- 每個錨點 ESP32 以約 20 Hz 對 gateway 發 ping，讀回覆中每個子載波的通道振幅（L-LTF），每 1 秒整理成一筆摘要，約 2 Hz 發到 `presence/<node>/csi`。
-- ESPHome 的 kitchenradar 與 NeoPixel 每 1 秒發一次 WiFi RSSI；CSI 的 `motion` 值變成 10 秒平均的 `sensor.rp_link_<node>_motion`，link RSSI 則是 20 秒標準差（dB）。
-- 每個錨點每 3 秒發 `presence/<node>/apple`：各錨點收到屋主手機的 BLE RSSI，就是一組位置指紋。
-- `calibrate.py --zone <z>` 依區域存下每個錨點的手機 BLE RSSI 中位數，加上 CSI／link 特徵的中位數。
-- HA 選 RMS 距離最小的區域（BLE 以 dB 計，特徵以 sigma 乘 `input_number.rp_feat_weight_db` 計，預設 6 dB；缺的特徵跳過）。
-
-## 設計
-兩類主要訊號，在 HA（`ha/room_presence.yaml`）裡用最近鄰校正指紋融合：
-1. 量 WiFi，人身上不用帶任何裝置。
-   - CSI：每個錨點 ESP32 以約 20 Hz 對 gateway 發 ping，讀回覆中每個子載波的通道振幅（L-LTF），把 1 秒的摘要（motion、still、mean、rssi、rssi_sd、n、ok）以約 2 Hz 發到 `presence/<node>/csi`。有人在房裡移動就會擾動通道；HA 的統計感測器 `sensor.rp_link_<node>_motion` 是 `motion` 的 10 秒平均（千分比）。
-   - Link RSSI：ESPHome 的 kitchenradar 與 NeoPixel 每 1 秒發一次 WiFi RSSI；`sensor.rp_link_kitchenradar_motion` / `_neopixel_motion` 是 20 秒標準差（dB）。
-2. BLE：每個錨點都看得到屋主手機（Apple Continuity 廣告），手機在每個錨點的 RSSI 就是一組位置指紋。節點每 3 秒發 `presence/<node>/apple`。載入手機 IRK 後只算屋主的手機（會解析輪替的私密位址）；沒載入時取最強的非靜止 Apple 廣告（桌下的 MacBook／iPad 5 分鐘後會被當成靜止濾掉）。
-3. 輔助證據：PC 閒置時間／鎖定（`PresencePcIdle` 排程工作 -> `presence/pcdesk/idle`；解鎖且閒置 < 60 秒 = pc_desk），以及廚房雷達（有 presence 且距離 < `rp_kitchen_max_cm` = 廚房提示）。
-
-融合：`calibrate.py --zone <z>` 依區域存下每個錨點的手機 BLE RSSI 中位數，加上 CSI／link 特徵的中位數（該位置安靜與移動時的量測值）。HA 選 RMS 距離最小的區域（BLE 以 dB 計，特徵以 sigma 乘 `input_number.rp_feat_weight_db` 計，預設 6 dB；缺的特徵跳過，遲滯 `rp_fp_hysteresis` 2.5 dB）。`yui_room_zone` 的判斷順序：PC 使用中 -> pc_desk；`yui_home` 關閉 -> away；廚房雷達提示 -> kitchen；所有 BLE 都低於 `rp_min_rssi` -> home；指紋區域；最後才取 pcdesk／workdesk 中較強的一邊。
-
-## 量到什麼
-
-13:28-13:32 屋主坐在 PC 前，系統卻顯示 kitchen（1800 W + 燈）。廚房證據現在只認雷達（`rp_kitchen_radar_hint`）；powermon >= 1000 W 和廚房燈數，只有在雷達前 2 分鐘內看到人時才算（`rp_kitchen_radar_recent`）。重跑 `analysis/a10_sim_fix.py`（`analysis/out_a10_kitchen_radar_only.txt`）：kitchen 列 603 -> 486，117 列改判 home，對 weak label 的分區準確率不變。
-
-只用 CSI 的分區準確率（`tools/fp_eval.py cv analysis/data/export.csv --cv visits --purge-s 15`，85 筆人工標註、4 個區域、leave-one-visit-out）：只用 BLE 0.82；CSI 權重加到 w = 6 dB 時 0.48（只用 motion 特徵 0.62）。以目前的特徵，單靠 CSI 明顯比 BLE 差。
-
-10-27 17:13 的 pcdesk 重置是板子自己重置（brownout／USB 供電），發佈沒有卡住；舊的 guard 之後讓 BLE 整個開機週期都關著。現在改成延後啟動。
-
-workdesk（LightController，RSSI 平均 -73.6 dBm，最弱的一條 link；從 `<server>` ping 平均 25 ms／最大 66 ms，kitchenradar 只要 8 ms）：`light.channel_b`（同一塊板上的 HomeKit 燈）在 presence 斷線的同一段時間也不可用，ESPHome 的 kitchenradar／neopixel 從來沒斷，其他 presence 節點也正常。所以是整塊板子離開網路，不只 presence 資料流；這個問題在 presence 韌體之前就有（屋主）。目前還分不出是重開機還是 Wi-Fi 掉線：新加的感測器 `sensor.rp_<node>_uptime`（來自 `/ble` 狀態）會在下一次斷線時給答案（uptime 重置 = 重開機，沒重置 = 關聯掉線）。
-
-## 錨點配置
-房間是一個長方形：一端是廚房／門口，另一端是窗戶和床，PC 桌和工作台在靠近床那端的兩面長牆上。
-| 節點 | 位置 | 硬體 |
+| 節點 | 本業 | 送出什麼 |
 |---|---|---|
-| `pcdesk` | PC 桌下、左後最深角，旁邊是電源延長線，人坐著時被身體擋住，緊貼 MacBook | lightbar2mqtt ESP32-C3 |
-| `cyd` | 在 PC 桌面上方（最好的 pc_desk 錨點，跟坐著的人視線直通） | NLDeskCYD ESP32 面板 |
-| `workdesk` | 工作台 | LightController ESP32-C3 |
-| `nlpi` | 床下地板上、金屬暖氣片前，緊鄰 TP-Link AX10（2.4 GHz AP）；只做 BLE | Raspberry Pi |
-| `kitchen` | 電表／廚房處的 powermon ESP32-C3；目前板子還放在 PC 旁（不在電表上）：裝好之前不要用它校正 `kitchen` 區 | powermon C3 |
-| links | kitchenradar（`<kitchenradar-ip>`）、neopixel（`<neopixel-ip>`）只提供 WiFi RSSI；雷達提示也由 kitchenradar 提供 | ESPHome D1 mini |
-`pcdesk` 和 `nlpi` 幾乎在同一條線上，又都被金屬和 2.4 GHz 流量干擾：不要相信「最強錨點勝出」，請用指紋。
+| `pcdesk` | PC 桌下的燈條控制器（[lightbar2mqtt](https://github.com/Hydr0neFN/lightbar2mqtt)，ESP32-C3） | 手機 RSSI、WiFi CSI |
+| `cyd` | PC 桌上的 [NLDeskCYD](https://github.com/Hydr0neFN/NLDeskCYD) 觸控面板 | 手機 RSSI、WiFi CSI |
+| `workdesk` | 工作台的 [LightController](https://github.com/Hydr0neFN/LightController)（ESP32-C3） | 手機 RSSI、WiFi CSI |
+| `kitchen` | 電表旁的 [powermon](https://github.com/Hydr0neFN/powermon)（ESP32-C3） | 手機 RSSI、WiFi CSI |
+| `nlpi` | 床下的 Raspberry Pi | 只有手機 RSSI |
+| kitchenradar、neopixel | ESPHome D1 mini | WiFi 連線 RSSI；kitchenradar 另外有人體雷達 |
+| PC | 我坐著用的那台電腦 | 閒置時間與鎖定狀態，每 10 秒一次 |
 
-## 這個設計依據的屋主事實
-- 手機：100 % 會跟著屋主出門。手錶：90 %，而且在家的時候放在桌上（只在戶外戴；打字／打電動時屋主會拿下來）。所以手錶永遠不當區域訊號，只輔助判斷在家／離家。
-- 固定的 Apple 裝置：2 台 MacBook 卡在 PC 桌板下，一台 iPad 在桌上的懸臂支架。它們整天用固定 RSSI 打廣告。見「靜止過濾」。
-- 錨點：lightbar ESP32-C3 在 PC 桌下左後最深角，旁邊是延長線和一堆線，人坐著時被身體擋住，就在 Mac 旁邊；`<server>` 在床下地板上、金屬暖氣片前，夾在一堆電源轉接頭之間，旁邊是 TP-Link AX10（2.4 GHz AP）；LightController 在工作台；NLDeskCYD 螢幕在 PC 桌面上方，本來會是最好的 pc_desk 錨點（現在 BLE + CSI 都跑在它上面，見目前狀態）。房間是一個長方形：一端是廚房／門口，另一端是窗戶和床，PC 桌和工作台在靠近床那端的兩面長牆上。結果：pcdesk 和 nlpi 幾乎在同一條線上，又都被金屬和 2.4 GHz 流量干擾，所以不要相信「最強錨點勝出」：要用校正過的指紋。校正時手機擺的方向要跟平常帶的一樣。
+房間是一個長方形：一端是廚房和門口，另一端是窗戶和床，PC 桌和工作台在靠床那端隔著房間相對。錨點擺的位置很吃虧。`pcdesk` 塞在後方角落、緊鄰延長線，我一坐下身體就把它擋住。`nlpi` 躺在金屬暖氣片前的地板上，旁邊是 2.4 GHz 的 AP。所以「訊號最強的錨點勝出」在這裡行不通。
 
-## 目前狀態（2026-10-27 ~14:50）
-所有韌體映像檔：`firmware/`（含密鑰，已 gitignore）；回復映像檔：`rollback/`。從這台 PC 做 OTA 會失敗（防火牆：裝置連不回來）- 一律從 `<server>` 做 OTA。HA 套件 `ha/room_presence.yaml` 於 13:13 部署；結果實體是 `sensor.yui_room_zone`。總開關 `input_boolean.room_presence_automations` 是 OFF。
-裝置表、2026-10-28 的變更、回滾步驟、屋主檢查清單與 bring-up 紀錄：[維運](docs/operations.zh-TW.md)。
+## 分區怎麼決定
 
-## 限制與未完成項目
-- CSI 和 link RSSI 看到的是「動作」。人坐著不動幾分鐘，這兩個特徵就讀成「空房間」；靜止的情況靠手機 BLE RSSI 和 PC 閒置。特徵能幫忙分辨是哪一區、房裡有沒有人，但不能數人數。
-- BLE RSSI 很吵（+-5-10 dB），會受手機怎麼帶、身體遮蔽影響；pcdesk／nlpi 的幾何位置不好。區域邊界附近本來就會跳，遲滯有幫助，但沒辦法做到完全準。
-- 沒載入手機 IRK 時，手機放著不動 5 分鐘以上會被當成靜止濾掉，鄰居的手機也可能勝出：校正時用哪種模式，跑的時候就用哪種；IRK 載入後要重新校正。
-- 指紋的品質取決於那 60 秒的校正；增加／移動錨點或換韌體後，全部區域都要重跑。節點重開後等 5 分鐘（靜止過濾）。
-- 所有錨點跟 AP 和其他錨點共用 2.4 GHz 頻段；每個 CSI 節點約 20 Hz 的 ping（4 個節點）用掉的 airtime 不算少。WiFi 開始不穩時，先對比較沒用的節點下 `csi_off`。
-- 廚房節點還沒裝到廚房；廚房區目前只靠雷達提示。
-- 不追第二個人、不做方向、除了手機 IRK 之外不做身分。
-- 已知未完成：loop-WDT 沒做故障注入；NimBLE host task 卡住，現在只有 lightbar 有 loop-WDT 擋著（cyd／LightController／powermon 還是只有 200 ms try-lock，沒有 loop WDT）。
+由上往下比對，第一個符合的就算數：
 
-## 建置與執行
-一次校正一個區域（手機放平常的口袋，每個約 1 分鐘，房裡不要有別人走動）：
+```mermaid
+flowchart LR
+  E["4 塊 ESP32 錨點<br>手機 RSSI + CSI"] --> M[("MQTT")]
+  P["Pi<br>手機 RSSI"] --> M
+  M --> T["Pi 上的追蹤器"]
+  M --> F["指紋比對"]
+  T --> H["HA 裡的規則"]
+  F --> H
+  R["廚房雷達<br>PC 閒置時間"] --> H
+  H --> Z["yui_room_zone"]
 ```
-py -3.13 calibrate.py --zone kitchen
-py -3.13 calibrate.py --zone work_desk
-py -3.13 calibrate.py --zone pc_desk
-py -3.13 calibrate.py --zone bed
+
+| 順位 | 條件 | 結果 |
+|---|---|---|
+| 1 | PC 沒鎖、閒置未滿 60 秒 | pc_desk |
+| 2 | 手機不在家 | away |
+| 3 | 剛才在 PC 前、PC 沒鎖、閒置未滿 5 分鐘、雷達沒反應 | pc_desk（發呆不算離開） |
+| 4 | 廚房雷達偵測到人 | kitchen，超過設定距離則是 bathroom |
+| 5 | 沒有任何錨點聽得到手機 | home |
+| 6 | 追蹤器的答案夠新、信心夠高 | 照追蹤器 |
+| 7 | 半夜、在家、PC 和雷達都沒動靜、手機訊號穩定 | bed |
+| 8 | 以上皆非 | 最接近的 BLE 指紋 |
+
+第 6 和第 8 列背後的兩個估計器：
+
+- **追蹤器**（`nlpi/presence-track`）：拿手機與手錶的 RSSI 加上 CSI 的 motion、still 做 Gaussian naive Bayes，用 7 天的規則標籤訓練，後面接一個隱藏式馬可夫濾波。沒看到兩個以上節點同時出現走動造成的突波，濾波器就傾向讓我留在原地。新的區域要信心到 0.7，或連續領先 2 分鐘，才會取代舊的。
+- **指紋比對**（備援）：我在某一區站著或坐著，`calibrate.py --zone <z>` 把每個節點的手機 RSSI 中位數存下來，HA 挑最接近的。`cyd` 和 `pcdesk` 權重是兩倍，`nlpi` 不算。WiFi 特徵可以用 `rp_feat_weight_db` 加進來，目前是 0（關閉）。
+
+`input_boolean.rp_csi_lead` 可以把追蹤器整個關掉，只留指紋那條路。這串規則有一個例外：半夜如果追蹤器以 0.7 以上的信心判定在床上，就算收不到手機訊號也不會改判 home，因為手機插著充電時常常好幾分鐘收不到。
+
+## 校正
+
+```bash
+python calibrate.py --zone pc_desk   # 另有 kitchen、work_desk、bed、bathroom；每區 60 秒
+python calibrate.py --show
 ```
-`--show --feat-note` 會印出存下來的手機 BLE 讀值和 CSI／link 特徵；`--clear <zone>` 刪掉其中一個。link 特徵需要能從這台 PC `ssh <server>`。
-重新部署 HA：把 `ha\room_presence.yaml` scp 到 `/opt/homeassistant/config/packages/`，跑 `docker exec homeassistant python -m homeassistant --script check_config -c /config`，再 `docker restart homeassistant`。
-單元測試：在 `nlpi\` 下跑 `py -3.13 -I -m unittest`（7 個測試）；`python tools/test_weak_labels.py`；`python nlpi/test_zone_log.py`。
-各節點韌體、OTA 路徑與建置目錄：[韌體與節點](docs/firmware.zh-TW.md)。
 
-## 目錄結構
-- `analysis/` - 廚房證據修正的重跑腳本與輸出（`a10_sim_fix.py`、`out_a10_*.txt`）。
-- `csi/` - CSI presence 模組（`csi_presence.cpp/.h`）。
-- `ha/` - HA 套件 `room_presence.yaml`、儀表板視圖來源、`fake_test.py`、`ha_states.py`、`test_fp_features.py`。
-- `lc-port/` - LightController CSI hook 的 diff 和 `patch_cyd.py`。
-- `nlpi/` - Pi 上的服務：BLE 掃描器、校正服務、標註網站、zone log、power log、單元測試。
-- `pc-idle/` - PC 閒置發佈程式和排程工作安裝腳本。
-- `tools/` - 建置／OTA 輔助腳本與評估腳本（`fp_eval.py`、`weak_labels.py`、`espota_slow.py`）。
-- 根目錄的 `calibrate.py` 與各 patch：`lightcontroller-ble-presence.patch`、`ble-watchdog.diff`、`ble-presence-guard.diff`、`cyd-port.diff`、`cyd-port2.diff.txt`、`ping_before_ps.txt`、`ping_after_ps.txt`。
+broker 位址寫在 `connect()` 裡，密碼讀 `pc-idle/mqtt-pass.local`（不在 repo 裡）。手機照平常的方式帶著，房裡其他人別亂動。移動錨點、換韌體或載入 IRK 之後，所有區域重做一次；節點剛重開要等 5 分鐘，靜止過濾器才準。
 
-## 文件
-- [維運：狀態與回滾](docs/operations.zh-TW.md) - 部署狀態、回滾、屋主檢查清單、bring-up 紀錄。
-- [韌體與節點](docs/firmware.zh-TW.md) - 各節點韌體、OTA 路徑、AX10 RSSI 的問題。
-- [Home Assistant 與資料紀錄](docs/home-assistant.zh-TW.md) - 實體、IRK、校正服務、標註網站、zone log、power log。
-- [既有方案](docs/prior-art.zh-TW.md) - 讀過什麼、還有什麼沒抄進來。
+## 一路上踩過的坑
 
-## 授權
+- **人坐在 PC 前，系統說在廚房。** 10 月 28 日，1800 W 的負載加上廚房的燈蓋過了其他證據。現在耗電和燈只有在雷達前 2 分鐘內看到人時才算數。拿舊紀錄重跑，判成 kitchen 的列數從 603 降到 486。
+- **我坐著不動，分區卻大約每 45 秒跳一次。** 每個 tick 都單獨判斷，指紋是舊的，CSI 又只拿進房一次的資料校正。追蹤器就是為此寫的。加入它的那個 commit 記載：同一段重跑紀錄，每小時換區 3.8 次。
+- **桌下兩台 MacBook 和一台 iPad 整天在廣播。** 過濾器會丟掉訊號 5 分鐘內變動不超過 6 dB 的位址。手機放著不動看起來也一樣，這是要載入手機 IRK 的理由之一。
+- **手錶在家多半躺在桌上**，所以指紋比對不用它分區。追蹤器倒是把它的 RSSI 當成其中一個特徵。
 
-MIT License，詳見 [LICENSE](LICENSE)。
+## 訊號
+
+- **WiFi CSI**：每塊 ESP32 以 25 Hz 對 gateway 發 ping，讀回覆裡每個子載波的通道振幅，把 1 秒的摘要以大約每秒兩次發到 `presence/<node>/csi`。AP 端不用加任何東西。
+- **BLE**：每個錨點每 3 秒把手機的 RSSI 發到 `presence/<node>/apple`。載入手機的 IRK 之後，就算私有位址一直換也認得出是同一支手機（[IRK 怎麼拿](docs/home-assistant.zh-TW.md)）。沒有 IRK 時，改用訊號最強、又不是靜止裝置的 Apple 廣播，訪客和鄰居也會算進去。
+
+## 限制
+
+- CSI 和連線 RSSI 只看得到動作。坐著幾分鐘不動，它們會以為房間沒人；這種情況靠手機和 PC 閒置時間撐著。
+- BLE RSSI 會因為口袋位置和身體遮擋擺盪 5 到 10 dB。在分區交界處跳來跳去是預期中的事。
+- 錨點和其他裝置共用 2.4 GHz。WiFi 開始不穩時，先對最沒用的節點下 `csi_off`。
+- 自動化預設是關的（`input_boolean.room_presence_automations`）。打開之後，燈條和工作台的規則才會動作。
+- 分不出第二個人，也判斷不了方向；認人全靠手機。
+- 整套是照著一個房間、一個人做的。做法可以參考，但整套照搬到你家是跑不起來的。
+
+## 不用硬體就能跑的部分
+
+濾波器、追蹤器、標籤規則和 CSI 的測試，在筆電上就能跑：
+
+```bash
+python nlpi/presence-track/test_tracker.py
+python nlpi/test_stationary.py
+python nlpi/test_zone_log.py
+python tools/test_weak_labels.py
+python nlpi/presence-csi/test_csi.py
+```
+
+## 東西放在哪
+
+- `csi/` 韌體端的 CSI 模組，所有 ESP32 錨點共用。其他 repo 要加的 BLE、CSI hook，做成 `*.patch`、`*.diff`，放在根目錄和 `lc-port/`。
+- `ha/room_presence.yaml` Home Assistant 套件：上面那串規則、指紋比對和自動化。
+- `nlpi/` Pi 上的服務：BLE 掃描、追蹤器、校正、標註網站、分區與電力紀錄。
+- `pc-idle/` PC 閒置時間發佈程式。`tools/` 編譯、OTA 與評估腳本。`calibrate.py` 從 PC 做指紋校正。
+
+延伸閱讀：[維運、回復與 bring-up 紀錄](docs/operations.zh-TW.md) · [韌體與節點](docs/firmware.zh-TW.md) · [Home Assistant 與資料紀錄](docs/home-assistant.zh-TW.md) · [既有做法](docs/prior-art.zh-TW.md)
+
+這裡最後一次 commit 是 2026-11-14。授權 MIT，見 [LICENSE](LICENSE)。

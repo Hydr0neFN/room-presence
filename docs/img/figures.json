@@ -1,0 +1,26 @@
+{
+  "loo": {
+    "source": "tools/fp_eval.py cv, 85 manual labels, 4 zones, leave-one-visit-out; recorded 2026-10-28 (docs/operations.md, commit 4b264a5). Label export is not in the repo.",
+    "labels": [
+      "Phone BLE only",
+      "BLE + CSI motion features",
+      "BLE + CSI/link features, w = 6 dB"
+    ],
+    "acc": [
+      0.82,
+      0.62,
+      0.48
+    ]
+  },
+  "tracker": {
+    "source": "message of commit 7a4218f (2026-11-13): replay 11-03..11-13 against hand truth, calibration seeds only. Data not in the repo.",
+    "labels": [
+      "Live classifier before",
+      "presence-track (GNB + HMM)"
+    ],
+    "bal": [
+      0.61,
+      0.948
+    ]
+  }
+}
