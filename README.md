@@ -67,7 +67,7 @@ python calibrate.py --show
 
 The broker address is written into `connect()` and the password comes from `pc-idle/mqtt-pass.local` (not in the repo). Carry the phone the way you normally do and keep others still. Redo every zone after moving an anchor, changing firmware or loading the IRK, and give a restarted node 5 minutes for its stationary filter.
 
-## What went wrong on the way
+## Faults found on the way
 
 - **I sat at the PC and was in the kitchen.** On 28 October, an 1800 W load and the kitchen light outvoted everything. Now power and light only count if the radar saw someone in the last 2 minutes. In a replay, kitchen rows fell from 603 to 486.
 - **The zone jumped about every 45 s while I sat still.** Every tick was decided alone, with stale fingerprints and CSI calibrated from one visit. That is why the tracker exists. Its commit reports 3.8 zone changes per hour on the replay above.
