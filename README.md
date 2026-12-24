@@ -109,4 +109,4 @@ python nlpi/presence-csi/test_csi.py
 
 More: [operations, rollback and bring-up log](docs/operations.md) · [firmware and nodes](docs/firmware.md) · [Home Assistant and data logs](docs/home-assistant.md) · [prior art](docs/prior-art.md)
 
-The last commit here is from 2026-11-14. MIT License, see [LICENSE](LICENSE).
+The last change to the presence code published here is from 2026-11-14. The copy running at home has later changes (a sleep latch, 2026-11-27) that are not in this repo. MIT License, see [LICENSE](LICENSE).
