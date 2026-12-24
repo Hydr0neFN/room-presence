@@ -109,4 +109,4 @@ python nlpi/presence-csi/test_csi.py
 
 延伸閱讀：[維運、回復與 bring-up 紀錄](docs/operations.zh-TW.md) · [韌體與節點](docs/firmware.zh-TW.md) · [Home Assistant 與資料紀錄](docs/home-assistant.zh-TW.md) · [既有做法](docs/prior-art.zh-TW.md)
 
-這裡最後一次 commit 是 2026-11-14。授權 MIT，見 [LICENSE](LICENSE)。
+這裡公開的偵測程式最後一次改動是 2026-11-14。家裡實際在跑的版本後來還有修改（2026-11-27 加了 sleep latch），沒有放進這個 repo。授權 MIT，見 [LICENSE](LICENSE)。
